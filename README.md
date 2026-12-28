@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # NVIDIA driver + matching CUDA toolkit for a Debian LXC on Proxmox VE 8.2+
-# Run as root on the PROXMOX HOST:   ./nvidia-lxc-install.sh <CTID>
+# Run as root INSIDE THE CONTAINER:   ./nvidia-lxc-install.sh
+# The host needs the same driver version loaded and the GPU passed through.
 set -euo pipefail
 
 DEFAULT_DRV=580.196.11
@@ -39,7 +40,6 @@ fetch_driver() {
   mv "$CACHE/$RUN.part" "$CACHE/$RUN"
 }
 
-# ---------------- inside the container ----------------
 install_ct() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
@@ -66,79 +66,20 @@ EOF
   $CUDA_DIR/bin/nvcc --version
 }
 
-if [[ ${1:-} == --in-container ]]; then select_version "$2"; install_ct; exit; fi
+[[ $(systemd-detect-virt --container) == lxc ]] || die "run this inside the LXC container, not on the host"
+[[ -c /dev/nvidiactl ]] || die "no GPU in this container, set up passthrough on the host first"
 
-# ---------------- on the Proxmox host ----------------
-command -v pct >/dev/null || die "run this on the Proxmox host"
-CTID=${1:-}
-[[ -n $CTID ]] || die "usage: $0 <CTID>"
-pct config "$CTID" >/dev/null || die "container $CTID not found"
-
-read -rp "Driver version to install [$DEFAULT_DRV]: " answer
-select_version "${answer:-$DEFAULT_DRV}"
+host=$(grep -oP 'Kernel Module.*?\s\K[0-9]+\.[0-9.]+' /proc/driver/nvidia/version 2>/dev/null | head -n1 || true)
+[[ -n $host ]] && echo "Host driver: $host"
+default=${host:-$DEFAULT_DRV}
+read -rp "Driver version to install [$default]: " answer
+select_version "${answer:-$default}"
+[[ -z $host || $DRV == "$host" ]] || die "must match the host driver ($host)"
 echo "Driver $DRV with CUDA $CUDA_VER"
 
 apt-get update
-apt-get install -y build-essential dkms wget pciutils "proxmox-headers-$(uname -r)"
-lspci | grep -qi nvidia || die "no NVIDIA GPU found (is it bound to a VM?)"
-
-printf 'blacklist nouveau\noptions nouveau modeset=0\n' > /etc/modprobe.d/blacklist-nouveau.conf
-if lsmod | grep -q '^nouveau'; then
-  update-initramfs -u -k all
-  echo "nouveau is loaded. Reboot the host, then run this script again."
-  exit 0
-fi
-
-# download first and check the CUDA link, so a typo fails before anything changes
-fetch_driver
+apt-get install -y wget ca-certificates
 wget -q --spider "$CUDA_URL" || die "CUDA download not found: $CUDA_URL"
-if [[ $(cat /sys/module/nvidia/version 2>/dev/null) != "$DRV" ]]; then
-  if pct status "$CTID" | grep -q running; then pct shutdown "$CTID" --forceStop 1; fi
-  sh "$CACHE/$RUN" --silent --dkms ||
-    die "driver install failed, see /var/log/nvidia-installer.log"
-fi
+install_ct
 
-loaded=$(cat /sys/module/nvidia/version 2>/dev/null || true)
-if [[ -n $loaded && $loaded != "$DRV" ]]; then
-  echo "Driver $loaded is still loaded. Reboot the host, then run this script again."
-  exit 0
-fi
-
-# create the device nodes at every boot, before containers start
-cat > /etc/systemd/system/nvidia-devnodes.service <<'EOF'
-[Unit]
-Description=Create NVIDIA device nodes
-Before=pve-guests.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/nvidia-modprobe -c 0 -c 255
-ExecStart=/usr/bin/nvidia-modprobe -u -c 0
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable --now nvidia-devnodes.service
-nvidia-smi
-
-# pass the devices through, using free devN slots
-for dev in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
-  [[ -c $dev ]] || continue
-  pct config "$CTID" | grep -Eq "^dev[0-9]+: (path=)?$dev(,|$)" && continue
-  i=0
-  while pct config "$CTID" | grep -q "^dev$i:"; do i=$((i+1)); done
-  pct set "$CTID" "-dev$i" "$dev,mode=0666"
-done
-
-# restart so the container sees the devices, then install inside it
-if pct status "$CTID" | grep -q running; then pct shutdown "$CTID" --forceStop 1; fi
-pct start "$CTID"
-sleep 10
-pct exec "$CTID" -- mkdir -p "$CACHE"
-pct push "$CTID" "$CACHE/$RUN" "$CACHE/$RUN"
-pct push "$CTID" "$(readlink -f "$0")" /root/nvidia-lxc-install.sh --perms 755
-pct exec "$CTID" -- /root/nvidia-lxc-install.sh --in-container "$DRV"
-
-echo "Done. Driver $DRV and CUDA $CUDA_VER are installed."
+echo "Done. Open a new shell to get nvcc on your PATH."
